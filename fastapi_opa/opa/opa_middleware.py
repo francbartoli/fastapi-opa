@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from collections.abc import Awaitable
@@ -88,10 +89,13 @@ class OPAMiddleware:
         self.skip_endpoints = [re.compile(skip) for skip in skip_endpoints]
         self.enable_authorization = enable_authorization
         self.max_buffer_size = max_buffer_size
-        # The default client is built lazily, on first use inside the
-        # running loop, and kept so connections are pooled; `aclose()`
-        # releases it. An injected client is owned by whoever passed it.
+        # The default client is built on first use inside the running
+        # loop and kept there so connections are pooled. Its connections
+        # belong to that loop, so a new loop gets a new client. It is
+        # closed at lifespan shutdown. An injected client is owned by
+        # whoever passed it.
         self._default_client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
         if not self.enable_authorization:
             logger.warning(
                 "OPA authorization is disabled (enable_authorization=False). "
@@ -105,7 +109,13 @@ class OPAMiddleware:
     ) -> None:
         try:
             if scope["type"] == "lifespan":
-                return await self.app(scope, receive, send)
+
+                async def close_at_shutdown(message: Message) -> None:
+                    if message["type"] == "lifespan.shutdown.complete":
+                        await self.aclose()
+                    await send(message)
+
+                return await self.app(scope, receive, close_at_shutdown)
 
             # Small hack to ensure that later we can still receive the body
             own_receive = OwnReceive(
@@ -207,8 +217,10 @@ class OPAMiddleware:
         """The client the decision request goes through."""
         if self.config.opa_client is not None:
             return self.config.opa_client
-        if self._default_client is None:
+        loop = asyncio.get_running_loop()
+        if self._default_client is None or self._client_loop is not loop:
             self._default_client = default_opa_client()
+            self._client_loop = loop
         return self._default_client
 
     async def aclose(self) -> None:
@@ -216,6 +228,7 @@ class OPAMiddleware:
         if self._default_client is not None:
             await self._default_client.aclose()
             self._default_client = None
+            self._client_loop = None
 
     async def get_decision(
         self,

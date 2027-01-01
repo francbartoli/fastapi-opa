@@ -116,7 +116,10 @@ The `package_name` maps to the OPA REST API path by replacing dots with slashes:
 The middleware asks OPA for a decision with an asynchronous request, so the
 event loop keeps serving other requests while OPA answers. By default it
 creates an `httpx.AsyncClient` with a five-second timeout on first use and
-keeps it for connection pooling; `await middleware.aclose()` releases it.
+keeps it for connection pooling. The connections belong to the event loop
+that opened them, so a new loop, such as a second `with TestClient(app)`
+block, gets a new client. The middleware closes its client when the app shuts
+down.
 
 Pass `opa_client` to use a client of your own, for example one with custom
 TLS settings, a different timeout, or another library. Any object with an
@@ -132,6 +135,18 @@ opa_config = OPAConfig(
     opa_client=httpx.AsyncClient(timeout=2.0, verify="/etc/ssl/opa-ca.pem"),
 )
 ```
+
+Give an injected client a timeout. Without one, an OPA that never answers
+keeps every request open. The middleware does not close a client you pass
+in.
+
+The default client behaves differently from the `requests` call of earlier
+versions:
+
+- `httpx` ignores `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE`. If OPA sits behind
+  TLS with an internal CA configured that way, set `SSL_CERT_FILE` or pass
+  `opa_client=httpx.AsyncClient(verify=...)`.
+- `httpx` does not follow redirects. Point `opa_host` at the final address.
 
 The same hook is the seam for tests: an in-memory client records the input
 documents and answers as told, and nothing needs patching.
